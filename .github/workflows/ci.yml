@@ -1,0 +1,109 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  backend:
+    name: Backend (Python 3.12 + PostgreSQL 16 + Redis 7)
+    runs-on: ubuntu-latest
+
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: app
+          POSTGRES_PASSWORD: local_dev
+          POSTGRES_DB: cashflow
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd="pg_isready -U app -d cashflow"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=10
+
+      redis:
+        image: redis:7-alpine
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd="redis-cli ping"
+          --health-interval=5s
+          --health-timeout=3s
+          --health-retries=10
+
+    env:
+      APP_ENV: ci
+      BROKER_MODE: fake
+      DATABASE_URL: postgresql+psycopg://app:local_dev@127.0.0.1:5432/cashflow
+      TEST_DATABASE_URL: postgresql+psycopg://app:local_dev@127.0.0.1:5432/cashflow
+      REDIS_URL: redis://127.0.0.1:6379/0
+      TOKEN_SIGNING_KEY: ci-test-signing-key-with-at-least-32-characters
+      ALLOWED_SYMBOL: SPY
+      RECONCILE_MAX_ATTEMPTS: "5"
+      ALPACA_PAPER_KEY_ID: ""
+      ALPACA_PAPER_SECRET: ""
+      ALPACA_PAPER_BASE_URL: https://paper-api.alpaca.markets
+      RUN_ALPACA_SMOKE: "0"
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: backend/pyproject.toml
+
+      - name: Install backend dependencies
+        working-directory: backend
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e ".[dev]"
+
+      - name: Run Alembic migrations against empty PostgreSQL database
+        working-directory: backend
+        run: alembic upgrade head
+
+      - name: Lint backend with Ruff
+        working-directory: backend
+        run: ruff check .
+
+      - name: Run backend test suite (unit, API, concurrency, fake-broker recovery)
+        working-directory: backend
+        run: pytest -v -m "not alpaca_smoke"
+
+  mobile:
+    name: Mobile (Flutter)
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+
+      - name: Fetch Dart and Flutter packages
+        working-directory: mobile
+        run: flutter pub get
+
+      - name: Analyze Flutter project
+        working-directory: mobile
+        run: flutter analyze
+
+      - name: Run Flutter widget and unit tests
+        working-directory: mobile
+        run: flutter test
